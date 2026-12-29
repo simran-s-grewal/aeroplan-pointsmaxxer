@@ -334,6 +334,24 @@ class CashRecovery(unittest.TestCase):
         self.assertEqual((len(self.ranked), self.calls.hits), (2, 1))
         self.assertTrue(meta["cash_groups_complete"])
 
+    def test_fresh_sessions_use_distinct_threads_only_for_cache_misses(self):
+        import threading
+        threads = []
+        def search(*args, **kwargs):
+            threads.append(threading.current_thread())
+            return []
+        with patch("fli.search.SearchFlights", autospec=True) as factory:
+            factory.return_value.search.side_effect = search
+            provider = FliProvider(fresh_sessions=True)
+            calls = CachedCall(self.cache, "fresh", 10)
+            rows = [award(departs_at=f"2099-01-0{i} 16:20") for i in (1, 2)]
+            for _ in range(2):
+                join_and_rank(rows, provider, calls, {})
+            self.assertEqual(factory.call_count, 2)
+            self.assertEqual(len(set(threads)), 2)
+            self.assertTrue(all(not t.is_alive() for t in threads))
+            self.assertEqual(calls.hits, 2)
+
     def test_public_fli_search(self):
         with patch("fli.search.SearchFlights", autospec=True) as factory:
             factory.return_value.search.return_value = None

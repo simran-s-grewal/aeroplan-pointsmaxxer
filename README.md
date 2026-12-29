@@ -223,6 +223,11 @@ on demand. A snapshot intentionally bypasses award expiration.
 
 ## Cash searches
 
+Use `--fresh-sessions` to start a fresh Fli HTTP session for each uncached
+cash search. Searches remain sequential and share Fli's rate limiter.
+This can add connection overhead. Cached results and award requests are
+unchanged. By default the scanner reuses its session.
+
 Each eligible cache miss makes one public [Fli 0.11.1 search](https://github.com/punitarani/fli/blob/v0.11.1/fli/search/flights.py).
 Fli manages its own HTTP retries and pacing. The optional `--cash-delay` sets
 additional minimum spacing between search starts and defaults to zero.

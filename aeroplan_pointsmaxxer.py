@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -421,9 +422,9 @@ def scan_awards_by_origin(
 
 class FliProvider:
     """Browser-free Google Flights cash prices via the pinned Fli library."""
-    def __init__(self):
+    def __init__(self, *, fresh_sessions=False):
         from fli.search import SearchFlights
-        self.searcher = SearchFlights()
+        self.searcher = None if fresh_sessions else SearchFlights()
 
     @staticmethod
     def validate(key: GroupKey):
@@ -452,7 +453,17 @@ class FliProvider:
             seat_type=SeatType[CABINS[key.cabin]], stops=MaxStops.NON_STOP,
             sort_by=SortBy.CHEAPEST, show_all_results=True,
         )
-        results = self.searcher.search(filters, currency=CURRENCY, language="en-CA", country="CA")
+        def query():
+            from fli.search import SearchFlights
+            searcher = self.searcher if self.searcher is not None else SearchFlights()
+            return searcher.search(filters, currency=CURRENCY, language="en-CA", country="CA")
+
+        if self.searcher is None:
+            # Fli 0.11.1 uses thread-local HTTP sessions and a process-wide limiter.
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                results = worker.submit(query).result()
+        else:
+            results = query()
         normalized: list[dict[str, Any]] = []
         for item in results or []:
             if not item.legs:
@@ -714,6 +725,8 @@ def main() -> int:
     p.add_argument("--retry-failed-only", action="store_true", help="Only query failed groups from --resume-from")
     p.add_argument("--cash-cache-hours", type=float)
     p.add_argument("--award-cache-hours", type=float)
+    p.add_argument("--fresh-sessions", action="store_true",
+                   help="Use a fresh Fli HTTP session for each uncached cash search")
     p.add_argument("--cash-delay", "--cash-request-delay", type=float, default=0.0, help="Optional extra spacing between Fli searches in seconds")
     p.add_argument("--cache-hours", type=float, default=6, help="Cache TTL; 0 ignores old cached responses")
     p.add_argument("--cache", type=Path, default=Path(".cache/aeroplan_pointsmaxxer.sqlite3"))
@@ -822,7 +835,7 @@ def main() -> int:
         log(f"Collected {len(awards)} award records; matching cash itineraries")
         # Check installation even if the first response would otherwise be a cache hit.
         try:
-            provider = FliProvider()
+            provider = FliProvider(fresh_sessions=args.fresh_sessions)
         except ImportError as exc:
             raise RuntimeError("Fli not installed. Run: python -m pip install -r requirements.txt") from exc
         # Stream raw quotes so a long scan need not hold all Google results in RAM.
