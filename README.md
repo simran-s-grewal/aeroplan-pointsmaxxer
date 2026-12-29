@@ -1,3 +1,23 @@
+## AI-free TL;DR - Maximize the CPP of your Aeroplan points
+This scraper gets the points redemption value of flights leaving from your origin airport going anywhere, and then pulls Google Flights data for that exact flight and calculates the CPP (cents per point). It then prints out a ranked report of the best possible redemption value for you to maximize your points.
+
+Here's an example of the output:
+
+| Rank | CPP | Route | Date | Flight | Cabin | Points | Taxes CAD | Cash CAD |
+|---:|---:|---|---|---|---|---:|---:|---:|
+| 1 | 9.38¢ | YYZ-FRA | 2026-12-30 | AC842 | business | 99,991 | 79.62 | 9463.00 |
+| 2 | 7.60¢ | YYZ-PTY | 2026-12-30 | CM471 | economy | 12,500 | 120.42 | 1071.00 |
+| 3 | 6.96¢ | YYZ-PVG | 2026-12-30 | AC27 | premium | 147,842 | 79.62 | 10369.00 |
+
+(for context, anything above 3.50¢ per point is great value. 6.00+¢ is insane)
+
+Limitations:
+1. No connecting flights - seats.aero only exposes direct flights.
+2. No round trips - seats.aero forces you to search for each direction individually.
+3. seats.aero only supports a 60-day lookup window in its free tier. If you want more than 60 days you need to pay for API access.
+4. seats.aero only allows 1000 API calls per day per ip. That's about enough for 1 origin airport for the whole 60 days.
+
+
 # Aeroplan Pointsmaxxer
 
 A browser-free Python pipeline for finding award seats departing one or more
