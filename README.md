@@ -190,8 +190,6 @@ set -o pipefail
 python -u aeroplan_pointsmaxxer.py \
   --resume-from output/comprehensive \
   --cache-hours 24 --max-cash-searches 15000 \
-  --cash-request-delay 2 --cash-retries 2 \
-  --cash-backoff-base 5 --cash-backoff-max 60 \
   2>&1 | tee -a scanner.log
 ```
 
@@ -210,8 +208,8 @@ Omit the small budget to retry all failures within the usual budget. Omit
 reuse the same original snapshot each time. To select failures from a newer
 run, point `--resume-from` at that run.
 
-Press Ctrl-C once or send SIGTERM and allow time for the current request or
-backoff and file writes. Each successful response commits immediately to
+Press Ctrl-C once or send SIGTERM and allow time for the current request and
+file writes. Each successful response commits immediately to
 SQLite. Cash quotes stream to disk. Reports use temporary files and rename
 on completion. The default output directory is timestamped. A nonempty
 `--output-dir` gets a new timestamped child so previous results survive.
@@ -223,64 +221,20 @@ unchanged. `--award-cache-hours` and `--cash-cache-hours` independently
 override `--cache-hours` for live searches. Expired entries are refreshed
 on demand. A snapshot intentionally bypasses award expiration.
 
-## How cash failures are handled
+## Cash searches
 
-In [Fli 0.11.1](https://github.com/punitarani/fli/blob/v0.11.1/fli/search/flights.py),
-the session warning concerns booking options. This scanner uses the one-way
-fetch path with session capture off. The separate parse exception means the
-decoded Google search page did not have the expected flight buckets at
-positions 2 and 3, or a bucket lacked its row array. The original logs cannot
-distinguish throttling from incomplete data or a layout change.
-[Issue 276](https://github.com/punitarani/fli/issues/276) describes an error
-envelope that can masquerade as empty inventory. An envelope alone does
-not establish an HTTP 429.
+Each eligible cache miss makes one public [Fli 0.11.1 search](https://github.com/punitarani/fli/blob/v0.11.1/fli/search/flights.py).
+Fli manages its own HTTP retries and pacing. The optional `--cash-delay` sets
+additional minimum spacing between search starts and defaults to zero.
+The budget counts searches. Fli may make multiple HTTP requests internally.
 
-The adapter in `cash_search.py` checks the page before Fli parses rows.
-It requires an explicit row array, accepts empty lists, and defers ambiguous
-shapes, including two absent buckets. It records only structural types and
-lengths, status and retry metadata. It uses private functions from the pinned
-release. Retest before upgrading. Fli may omit individual undecodable rows
-or return only a subset of Google fares. Its segment model requires airport
-enum members. Missing codes such as DJT are skipped locally without airport
-substitution, retries or budget use.
-
-- Each new one-way search attempt, including retries, counts against
-  `--max-cash-searches`. Cache hits are free. Fli handles missing pages and
-  verification through its native recovery loop. Each extra GET counts
-  against both the group retry limit and the scan budget. The adapter
-  disables duplicate HTTP retries while retaining Fli's limiter and timeouts. HTTP
-  redirects within one GET are part of the same attempt.
-- The default interval between starts is two seconds (`--cash-delay` or
-  `--cash-request-delay`, minimum 0.5). At two seconds, 10,802 uncached
-  groups take at least six hours. Allow extra time for retries and I/O.
-- Timeouts, connection failures, transient HTTP errors, error envelopes and
-  malformed pages share two retries by default. Native page retries use
-  Fli's timing plus the scanner's minimum interval and appear as `fli_retry`.
-  For scanner retries the wait is randomly selected
-  between half and all of the current ceiling. The ceiling starts at five
-  seconds and doubles up to 60. Set `--cash-retries 0` for one attempt.
-- A failed group is deferred after exhausting retries. Five consecutive
-  exhausted transient groups stop new requests. Cached hits and permanent
-  group errors do not affect that streak. HTTP 429, persistent verification, unsupported clients, access denials, certificate
-  problems or unexpected exceptions stop new searches immediately. A
-  Retry-After deadline persists in SQLite across runs. A wait above the
-  backoff cap stops the run instead of retrying early. Respect the deadline
-  and investigate access errors before restarting. Cached groups still run.
-
-### Reading summary.json
-
-`cash_groups_processed` includes cache hits and valid empty results.
-`cash_groups_attempted` counts distinct groups with a new attempt.
-`cash_new_searches` includes `cash_retried_requests`. Unattempted groups
-exclude cache hits and include local rejections. Processed, permanently
-failed and deferred groups sum to the total. Deferred includes skipped
-work. `cash_errors` lists individual failures, including recovered attempts,
-with query, attempt (zero for preflight), category, HTTP status, shape and
-decision. Rate-limit and malformed counters count events. Empty results and
-unsupported airports count groups. `matched` and `exact_matches` count ranked
-awards. A valid empty group can produce `no_exact_flight_match`. Missing cash
-data is a separate failure. Check `cash_scan_stop_reason`, `unmatched_by_reason`
-and `complete` before comparing rankings across runs.
+If a search raises an exception, the scanner records the group in
+`cash_errors`, leaves it uncached and continues with the next group.
+There is no consecutive-error cutoff or persistent pause. A no-results
+return from Fli is cached as an empty group. Failed groups leave the run
+incomplete. The scanner still honors cancellation and `--max-cash-searches`.
+The legacy summary fields `cash_retried_requests` and `cash_cooldowns`
+remain zero because they count scanner-level actions only.
 
 ## Access limits & practical constraints
 

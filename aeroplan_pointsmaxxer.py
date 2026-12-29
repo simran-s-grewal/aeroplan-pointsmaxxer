@@ -22,7 +22,7 @@ import sys
 import time
 from typing import Any, Callable, Iterable
 
-from cash_search import CashScan, Failure, BudgetedClient, classify
+from cash_search import CashScan, Failure
 from aeroplan_pointsmaxxer_seats_aero import SeatsAeroClient, SeatsAeroError
 
 CABINS = {
@@ -424,10 +424,6 @@ class FliProvider:
     def __init__(self):
         from fli.search import SearchFlights
         self.searcher = SearchFlights()
-        self.searcher.client = BudgetedClient(self.searcher.client)
-
-    def set_retry_handler(self, handler):
-        self.searcher.client.before_retry = handler
 
     @staticmethod
     def validate(key: GroupKey):
@@ -456,19 +452,7 @@ class FliProvider:
             seat_type=SeatType[CABINS[key.cabin]], stops=MaxStops.NON_STOP,
             sort_by=SortBy.CHEAPEST, show_all_results=True,
         )
-        transport = self.searcher.client
-        try:
-            results = self.searcher._fetch_flights(
-                filters, currency=CURRENCY, language="en-CA", country="CA", capture_session=False,
-            )
-        except Failure:
-            raise
-        except Exception as exc:
-            if transport.pending is not None:
-                raise transport.pending from exc
-            raise classify(exc, transport.response, transport.shape) from exc
-        finally:
-            transport.clear()
+        results = self.searcher.search(filters, currency=CURRENCY, language="en-CA", country="CA")
         normalized: list[dict[str, Any]] = []
         for item in results or []:
             if not item.legs:
@@ -579,7 +563,7 @@ def rank_one(award: dict[str, Any], key: MatchKey, cash: dict[str, Any],
 
 def join_and_rank(
     awards: list[dict[str, Any]], provider: Any, calls: CachedCall,
-    fx: dict[str, Decimal], *, retries=2, base=5, cap=60, only=None, quote_sink=None,
+    fx: dict[str, Decimal], *, only=None, quote_sink=None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     groups: dict[GroupKey, list[tuple[dict[str, Any], MatchKey]]] = defaultdict(list)
     unmatched: list[dict[str, Any]] = []
@@ -594,7 +578,7 @@ def join_and_rank(
 
     ranked: list[dict[str, Any]] = []
     quotes: list[dict[str, Any]] = []
-    scan = CashScan(provider, calls, log, retries, base, cap, only)
+    scan = CashScan(provider, calls, log, only)
     processed = empty = 0
 
     # Deterministic grouping; cheapest award point costs first when a run has a
@@ -656,10 +640,11 @@ def join_and_rank(
         "cash_groups_complete": processed == len(groups),
         "cash_errors": scan.errors,
         "cash_scan_stop_reason": scan.stop,
+        "cash_cooldowns": 0,
         "cash_groups_failed_after_attempt": scan.counts["attempted"] - (processed - calls.hits),
         "cash_groups_attempted": scan.counts["attempted"],
         "cash_groups_unattempted": len(groups) - calls.hits - scan.counts["attempted"],
-        "cash_retried_requests": scan.counts["retried"],
+        "cash_retried_requests": 0,
         "cash_groups_permanently_failed": scan.counts["permanent"],
         "cash_groups_deferred": scan.counts["deferred"],
         "cash_unsupported_airports": scan.counts["unsupported_airport"],
@@ -727,12 +712,9 @@ def main() -> int:
     p.add_argument("--award-batch-size", type=int, default=50, help="Destinations per Seats.aero search (1–100)")
     p.add_argument("--resume-from", type=Path, help="Reuse completed award snapshot in this directory")
     p.add_argument("--retry-failed-only", action="store_true", help="Only query failed groups from --resume-from")
-    p.add_argument("--cash-retries", type=int, default=2)
-    p.add_argument("--cash-backoff-base", type=float, default=5)
-    p.add_argument("--cash-backoff-max", type=float, default=60)
     p.add_argument("--cash-cache-hours", type=float)
     p.add_argument("--award-cache-hours", type=float)
-    p.add_argument("--cash-delay", "--cash-request-delay", type=float, default=2.0, help="Minimum seconds between new Fli searches")
+    p.add_argument("--cash-delay", "--cash-request-delay", type=float, default=0.0, help="Optional extra spacing between Fli searches in seconds")
     p.add_argument("--cache-hours", type=float, default=6, help="Cache TTL; 0 ignores old cached responses")
     p.add_argument("--cache", type=Path, default=Path(".cache/aeroplan_pointsmaxxer.sqlite3"))
     p.add_argument("--output-dir", type=Path, default=Path("output/") / datetime.now().strftime("%Y%m%d-%H%M%S"))
@@ -791,13 +773,11 @@ def main() -> int:
         if args.max_cash_searches < 1 or not 1 <= args.award_batch_size <= 100:
             raise ValueError("Cash search budget must be positive; award batch size must be 1-100")
         for value in (args.cash_delay, args.cache_hours, args.cash_cache_hours,
-                      args.award_cache_hours, args.cash_backoff_base, args.cash_backoff_max):
+                      args.award_cache_hours):
             if value is not None and (not math.isfinite(value) or value < 0):
                 raise ValueError("Delays and cache hours must be finite and nonnegative")
-        if not 0 <= args.cash_retries <= 10 or not 0 < args.cash_backoff_base <= args.cash_backoff_max:
-            raise ValueError("Require 0–10 retries and 0 < backoff base <= backoff max")
-        if args.cash_delay < 0.5 or args.cache_hours < 0 or args.top < 0:
-            raise ValueError("Require --cash-delay >= 0.5, --cache-hours >= 0, and --top >= 0")
+        if args.top < 0:
+            raise ValueError("Require --top >= 0")
         if args.max_points is not None and args.max_points < 1:
             raise ValueError("--max-points must be positive")
         programs = comma_list(args.programs.lower())
@@ -856,8 +836,7 @@ def main() -> int:
                 separator = ",\n"
 
             ranked, unmatched, _, cash_meta = join_and_rank(
-                awards, provider, cash_calls, fx, retries=args.cash_retries,
-                base=args.cash_backoff_base, cap=args.cash_backoff_max, only=only, quote_sink=emit,
+                awards, provider, cash_calls, fx, only=only, quote_sink=emit,
             )
             handle.write("]\n")
         tmp.replace(args.output_dir / "cash_quotes.json")

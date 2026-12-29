@@ -5,9 +5,9 @@ from decimal import Decimal
 import unittest
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
-from cash_search import Failure, BudgetedClient, validate_payload
+from cash_search import Failure
 from aeroplan_pointsmaxxer import FliProvider, main
 
 from aeroplan_pointsmaxxer import (
@@ -276,12 +276,6 @@ class CashRecovery(unittest.TestCase):
         self.root = Path(directory.name)
         self.cache = Cache(self.root / "test.db", 24)
         self.addCleanup(self.cache.close)
-        self.sleep = self.enter_patch(patch("cash_search.time.sleep"))
-        self.enter_patch(patch("cash_search.random.uniform", side_effect=lambda lo, hi: hi))
-
-    def enter_patch(self, patcher):
-        self.addCleanup(patcher.stop)
-        return patcher.start()
 
     def scan(self, answers, rows=None, budget=50, **options):
         self.calls = CachedCall(self.cache, "cash", budget)
@@ -290,29 +284,15 @@ class CashRecovery(unittest.TestCase):
             rows or [award()], provider, self.calls, {"CAD": Decimal(1)}, **options)
         return meta
 
-    def test_short_response_recovers(self):
-        with self.assertRaises(Failure) as ctx:
-            validate_payload([[]])
-        meta = self.scan([ctx.exception, [cash()]])
-        self.assertEqual((meta["cash_malformed_responses"], meta["exact_matches"]), (1, 1))
-        self.assertEqual((meta["cash_retried_requests"], self.calls.new_calls), (1, 2))
-        self.sleep.assert_called_once_with(5)
-        self.assertTrue(meta["cash_groups_complete"])
-
-    def test_repeated_bad_payload_never_cached(self):
-        meta = self.scan([None, {}, IndexError()], base=4, cap=6)
-        self.assertEqual(self.sleep.call_args_list, [call(4), call(6)])
-        self.assertEqual(meta["cash_malformed_responses"], 3)
+    def test_bad_payload_never_cached(self):
+        meta = self.scan([IndexError()])
+        self.assertEqual(meta["cash_malformed_responses"], 1)
         self.assertEqual(meta["cash_groups_deferred"], 1)
         self.assertFalse(meta["cash_groups_complete"])
         self.assertEqual(self.scan([[cash()]])["exact_matches"], 1)
         self.assertEqual(self.calls.hits, 0)
 
-    def test_explicit_empty_only(self):
-        for bad in (None, [], [None]*4, [[], None, [], None], [[], None, [None], None]):
-            with self.assertRaises(Failure):
-                validate_payload(bad)
-        validate_payload([[], None, [[]], None])
+    def test_empty_results_cached(self):
         meta = self.scan([[]])
         self.assertEqual(meta["cash_empty_groups"], 1)
         self.assertTrue(meta["cash_groups_complete"])
@@ -334,46 +314,16 @@ class CashRecovery(unittest.TestCase):
         self.assertEqual(calls.new_calls, 1)
         self.assertEqual(provider.search.call_args.args[0].destination, "EWR")
 
-    def test_rate_limit_preserves_pause_across_runs(self):
-        cause = RuntimeError()
-        cause.response = SimpleNamespace(status_code=429, headers={"Retry-After": "90"})
-        wrapped = RuntimeError("wrapped")
-        wrapped.__cause__ = cause
-        meta = self.scan([wrapped], [award(), award(destination="ORD")])
-        self.assertEqual(meta["cash_rate_limit_errors"], 1)
-        self.assertEqual(meta["cash_errors"][0]["http_status"], 429)
-        self.assertEqual(meta["cash_groups_unattempted"], 1)
-        self.assertEqual(self.scan([])["cash_scan_stop_reason"], "retry_after")
-        self.assertEqual(self.calls.new_calls, 0)
-
-    def test_service_unavailable_retry_after(self):
-        error = RuntimeError()
-        error.response = SimpleNamespace(status_code=503, headers={"retry-after": "12"})
-        self.scan([error, [cash()]])
-        self.sleep.assert_called_once_with(12)
-        self.assertEqual(len(self.ranked), 1)
-
-    def test_access_stop_still_reads_later_cache(self):
-        self.scan([[cash(destination="ORD")]], [award(destination="ORD")])
-        meta = self.scan([RuntimeError("HTTP 403")], [award(), award(destination="ORD")])
-        self.assertEqual(meta["cash_scan_stop_reason"], "access_denied")
-        self.assertEqual((self.calls.new_calls, self.calls.hits), (1, 1))
-        self.assertEqual(len(self.ranked), 1)
-        self.sleep.assert_not_called()
-
-    def test_outage_and_isolated_failures(self):
-        rows = [award(destination=d) for d in ("EWR","LGA","ORD","SEA","SFO","YUL","YYC")]
-        meta = self.scan([TimeoutError(), []] + [TimeoutError()] * 5, rows, retries=0)
-        self.assertEqual(meta["cash_scan_stop_reason"], "sustained_failures")
-        self.assertEqual(meta["cash_groups_processed"], 1)
+    def test_old_pause_and_errors_do_not_stop_next_group(self):
+        self.cache.db.execute("CREATE TABLE cash_pause (id INTEGER PRIMARY KEY, until REAL)")
+        self.cache.db.execute("INSERT INTO cash_pause VALUES(1, 9999999999)")
+        rows = [award(departs_at=f"2027-01-{day} 16:20") for day in range(10, 17)]
+        meta = self.scan([TimeoutError()] * 5 + [Failure("rate_limit", 429), []], rows)
+        self.assertIsNone(meta["cash_scan_stop_reason"])
         self.assertEqual(self.calls.new_calls, 7)
-        self.assertEqual(self.scan([TimeoutError()]*5, rows, retries=0)["cash_groups_unattempted"], 1)
-
-    def test_budget_during_retry(self):
-        meta = self.scan([TimeoutError(), TimeoutError()], budget=2)
-        self.assertEqual(meta["cash_retried_requests"], 1)
-        self.assertEqual(meta["cash_scan_stop_reason"], "cash_budget_exhausted")
-        self.assertEqual(self.sleep.call_count, 1)
+        self.assertEqual(meta["cash_groups_deferred"], 6)
+        self.assertEqual(meta["cash_empty_groups"], 1)
+        self.assertEqual(meta["cash_rate_limit_errors"], 1)
 
     def test_interrupted_then_resume(self):
         rows = [award(), award(destination="LGA")]
@@ -384,61 +334,14 @@ class CashRecovery(unittest.TestCase):
         self.assertEqual((len(self.ranked), self.calls.hits), (2, 1))
         self.assertTrue(meta["cash_groups_complete"])
 
-    def run_pages(self, reasons, **options):
-        responses = [SimpleNamespace(headers={}, status_code=200, url="https://example.org",
-                                     text=reason) for reason in reasons]
-        self.once = Mock(side_effect=responses)
-
-        class Client:
-            def get(self):
-                raise AssertionError("nested HTTP retry")
-
-        Client.get.__wrapped__ = self.once
-        client = Client()
-        client._reset_cookies = Mock()
-        transport = BudgetedClient(client)
-
-        def search(group):
-            # Simulate Fli's missing-page loop with the pinned client hook.
-            for _ in range(3):
-                page = transport.get("url")
-                if page.text == "results":
-                    return [cash()]
-                if page.text == "verification":
-                    transport._reset_cookies()
-            raise transport.pending
-
-        module = SimpleNamespace(
-            extract_payload=lambda text: [[], None, [[]], None] if text == "results" else None,
-            _blocked_page_reason=lambda page: page.text)
-        provider = SimpleNamespace(search=search, set_retry_handler=lambda f: setattr(
-            transport, "before_retry", f))
-        calls = CachedCall(self.cache, "pages", options.pop("budget", 10))
-        with patch.dict("sys.modules", {"fli.search._tfs": module}):
-            meta = join_and_rank([award()], provider, calls, {"CAD": Decimal(1)}, **options)[-1]
-        self.assertEqual(calls.new_calls, self.once.call_count)
-        return meta
-
-    def test_native_verification_recovery(self):
-        meta = self.run_pages(["verification", "results"])
-        self.assertEqual(meta["exact_matches"], 1)
-        self.assertEqual(meta["cash_retried_requests"], 1)
-        self.assertEqual(meta["cash_errors"][0]["decision"], "fli_retry")
-
-    def test_native_recovery_respects_budget(self):
-        meta = self.run_pages(["error_response"], budget=1)
-        self.assertEqual(meta["cash_scan_stop_reason"], "cash_budget_exhausted")
-        self.assertEqual(self.once.call_count, 1)
-
-    def test_persistent_verification_stops(self):
-        meta = self.run_pages(["verification"] * 3)
-        self.assertEqual(meta["cash_scan_stop_reason"], "verification")
-        self.assertEqual(self.once.call_count, 3)
-
-    def test_unsupported_client_stops_immediately(self):
-        meta = self.run_pages(["unsupported"])
-        self.assertEqual(meta["cash_scan_stop_reason"], "unsupported_client")
-        self.assertEqual(self.once.call_count, 1)
+    def test_public_fli_search(self):
+        with patch("fli.search.SearchFlights", autospec=True) as factory:
+            factory.return_value.search.return_value = None
+            provider = FliProvider()
+            self.assertEqual(provider.search(award_key(award()).group), [])
+            factory.return_value.search.assert_called_once()
+            self.assertEqual(factory.return_value.search.call_args.kwargs,
+                             dict(currency="CAD", language="en-CA", country="CA"))
 
     def test_reported_groups_recover_without_cross_matching(self):
         # Replay the 18 reported query identities with synthetic fares and failures.
@@ -463,7 +366,10 @@ class CashRecovery(unittest.TestCase):
 
         meta = self.scan(answer, rows)
         self.assertEqual(len(attempted), 18)
-        self.assertEqual(meta["cash_retried_requests"], 18)
+        self.assertEqual(meta["cash_retried_requests"], 0)
+        self.assertEqual(meta["cash_groups_failed_after_attempt"], 18)
+        self.assertIsNone(meta["cash_scan_stop_reason"])
+        meta = self.scan(answer, rows)
         self.assertEqual(meta["exact_matches"], 18)
         self.assertTrue(all(r["cash_fare_cad"] == 270 for r in self.ranked))
 
