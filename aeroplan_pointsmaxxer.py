@@ -22,7 +22,7 @@ import sys
 import time
 from typing import Any, Callable, Iterable
 
-from cash_search import CashScan, Failure, SingleGet, classify
+from cash_search import CashScan, Failure, BudgetedClient, classify
 from aeroplan_pointsmaxxer_seats_aero import SeatsAeroClient, SeatsAeroError
 
 CABINS = {
@@ -230,6 +230,11 @@ class CachedCall:
         return self.fetch(key, function)
 
     def fetch(self, key: str, function: Callable[[], Any]) -> tuple[Any, str]:
+        self.reserve()
+        result = function()
+        return result, self.cache.put(key, result)
+
+    def reserve(self):
         if self.new_calls >= self.max_new:
             raise BudgetExceeded(f"{self.namespace} reached its limit of {self.max_new} new calls")
         wait = self.delay - (time.monotonic() - self.last_call)
@@ -239,8 +244,6 @@ class CachedCall:
             raise BudgetExceeded("Scan interrupted")
         self.new_calls += 1
         self.last_call = time.monotonic()
-        result = function()
-        return result, self.cache.put(key, result)
 
 
 def pages(fetch: Callable[[dict[str, Any]], tuple[dict[str, Any], str]],
@@ -421,7 +424,10 @@ class FliProvider:
     def __init__(self):
         from fli.search import SearchFlights
         self.searcher = SearchFlights()
-        self.searcher.client = SingleGet(self.searcher.client)
+        self.searcher.client = BudgetedClient(self.searcher.client)
+
+    def set_retry_handler(self, handler):
+        self.searcher.client.before_retry = handler
 
     @staticmethod
     def validate(key: GroupKey):
@@ -458,9 +464,11 @@ class FliProvider:
         except Failure:
             raise
         except Exception as exc:
+            if transport.pending is not None:
+                raise transport.pending from exc
             raise classify(exc, transport.response, transport.shape) from exc
         finally:
-            transport.response = transport.shape = None
+            transport.clear()
         normalized: list[dict[str, Any]] = []
         for item in results or []:
             if not item.legs:

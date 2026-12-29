@@ -1,4 +1,4 @@
-"""Single-attempt Fli transport and bounded cash search policy."""
+"""Budgeted Fli transport and bounded cash search policy."""
 from __future__ import annotations
 
 from collections import Counter
@@ -98,17 +98,30 @@ def validate_payload(inner, status=200, after=0):
     raise Failure("malformed_response", status, after, shape)
 
 
-class SingleGet:
+class BudgetedClient:
     """Adapter specific to flights 0.11.1. Never change global Fli settings."""
     def __init__(self, client):
         self.client = client
         self.get_once = getattr(type(client).get, "__wrapped__", None)
         if self.get_once is None:
             raise RuntimeError("Unexpected Fli transport. Install flights==0.11.1.")
-        self.shape = self.response = None
+        self.before_retry = None
+        self.clear()
+
+    def clear(self):
+        self.shape = self.response = self.pending = None
+
+    def __getattr__(self, name):
+        # Expose the original client's session hooks to Fli's fetch_payload.
+        return getattr(self.client, name)
 
     def get(self, url, **kwargs):
         from fli.search._tfs import extract_payload, _blocked_page_reason
+        if self.pending is not None:
+            if self.before_retry is None:
+                raise self.pending
+            self.before_retry(self.pending)
+            self.clear()
         # Skip only Tenacity's decorator. Keep Fli's limiter, TLS and timeout.
         response = self.get_once(self.client, url, **kwargs)
         self.response = response
@@ -116,18 +129,28 @@ class SingleGet:
         after = retry_seconds(response.headers.get("Retry-After"))
         reason = _blocked_page_reason(response)
         target = urlsplit(str(response.url))
-        if (reason in ("verification", "unsupported") or target.path.startswith("/sorry")
+        if reason == "unsupported":
+            raise Failure("unsupported_client", status, after)
+        if (target.path.startswith("/sorry")
                 or (target.hostname or "").startswith(("consent.", "accounts."))):
             raise Failure("access_denied", status, after)
-        if reason == "error_response":
-            raise Failure("upstream_envelope", status, after)
-        # Raise before fetch_payload can silently retry a missing ds:1.
-        self.shape = validate_payload(extract_payload(response.text), status, after)
+
+        payload = extract_payload(response.text)
+        if payload is None:
+            # Fli owns missing-page recovery. Its next GET must still fit
+            # the same group retry limit and scan budget as an outer retry.
+            category = {"verification": "verification",
+                        "error_response": "upstream_envelope"}.get(reason, "malformed_response")
+            self.pending = Failure(category, status, after)
+            if after:
+                raise self.pending
+        else:
+            self.shape = validate_payload(payload, status, after)
         return response
 
 
 TRANSIENT = {"network", "upstream", "malformed_response", "upstream_envelope"}
-STOP = {"rate_limit", "access_denied", "certificate"}
+STOP = {"verification", "unsupported_client", "rate_limit", "access_denied", "certificate"}
 
 
 class CashScan:
@@ -139,6 +162,8 @@ class CashScan:
         self.counts = Counter()
         self.errors = []
         self.attempt = 0
+        if hasattr(provider, "set_retry_handler"):
+            provider.set_retry_handler(self.native_retry)
         db = calls.cache.db
         db.execute("CREATE TABLE IF NOT EXISTS cash_pause (id INTEGER PRIMARY KEY, until REAL)")
         row = db.execute("SELECT until FROM cash_pause WHERE id=1").fetchone()
@@ -157,7 +182,17 @@ class CashScan:
                  f"{failure.category} HTTP={failure.status or '-'} shape={failure.shape} "
                  f"{decision} delay={delay:.2f}s Retry-After={failure.after}s")
 
+    def native_retry(self, failure):
+        if (self.attempt > self.retries or self.calls.new_calls >= self.calls.max_new
+                or self.calls.cancelled):
+            raise failure
+        self.record(self.query, failure, "fli_retry")
+        self.calls.reserve()
+        self.attempt += 1
+        self.counts["retried"] += 1
+
     def lookup(self, group, query):
+        self.query = query
         self.attempt = 0
         try:
             return self._lookup(group, query)

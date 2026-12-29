@@ -245,19 +245,23 @@ enum members. Missing codes such as DJT are skipped locally without airport
 substitution, retries or budget use.
 
 - Each new one-way search attempt, including retries, counts against
-  `--max-cash-searches`. Cache hits are free. The adapter disables nested
-  page and HTTP retries while retaining Fli's limiter and timeouts. HTTP
+  `--max-cash-searches`. Cache hits are free. Fli handles missing pages and
+  verification through its native recovery loop. Each extra GET counts
+  against both the group retry limit and the scan budget. The adapter
+  disables duplicate HTTP retries while retaining Fli's limiter and timeouts. HTTP
   redirects within one GET are part of the same attempt.
 - The default interval between starts is two seconds (`--cash-delay` or
   `--cash-request-delay`, minimum 0.5). At two seconds, 10,802 uncached
   groups take at least six hours. Allow extra time for retries and I/O.
 - Timeouts, connection failures, transient HTTP errors, error envelopes and
-  malformed pages get two retries by default. The wait is randomly selected
+  malformed pages share two retries by default. Native page retries use
+  Fli's timing plus the scanner's minimum interval and appear as `fli_retry`.
+  For scanner retries the wait is randomly selected
   between half and all of the current ceiling. The ceiling starts at five
   seconds and doubles up to 60. Set `--cash-retries 0` for one attempt.
 - A failed group is deferred after exhausting retries. Five consecutive
   exhausted transient groups stop new requests. Cached hits and permanent
-  group errors do not affect that streak. HTTP 429, access checks, certificate
+  group errors do not affect that streak. HTTP 429, persistent verification, unsupported clients, access denials, certificate
   problems or unexpected exceptions stop new searches immediately. A
   Retry-After deadline persists in SQLite across runs. A wait above the
   backoff cap stops the run instead of retrying early. Respect the deadline

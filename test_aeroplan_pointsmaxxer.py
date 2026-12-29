@@ -7,7 +7,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from cash_search import Failure, SingleGet, validate_payload
+from cash_search import Failure, BudgetedClient, validate_payload
 from aeroplan_pointsmaxxer import FliProvider, main
 
 from aeroplan_pointsmaxxer import (
@@ -384,23 +384,61 @@ class CashRecovery(unittest.TestCase):
         self.assertEqual((len(self.ranked), self.calls.hits), (2, 1))
         self.assertTrue(meta["cash_groups_complete"])
 
-    def test_transport_rejects_bad_pages_before_fli_retries(self):
-        response = SimpleNamespace(headers={}, status_code=200, url="https://example.org", text="")
-        once = Mock(return_value=response)
+    def run_pages(self, reasons, **options):
+        responses = [SimpleNamespace(headers={}, status_code=200, url="https://example.org",
+                                     text=reason) for reason in reasons]
+        self.once = Mock(side_effect=responses)
+
         class Client:
             def get(self):
-                raise AssertionError("nested retry")
-            get.__wrapped__ = once
-        transport = SingleGet(Client())
-        for reason, expected in [(None, "malformed_response"), ("verification", "access_denied"),
-                                 ("error_response", "upstream_envelope")]:
-            module = SimpleNamespace(extract_payload=lambda text: None,
-                                     _blocked_page_reason=lambda r: reason)
-            with patch.dict("sys.modules", {"fli.search._tfs": module}):
-                with self.assertRaises(Failure) as ctx:
-                    transport.get("url")
-                self.assertEqual(ctx.exception.category, expected)
-        self.assertEqual(once.call_count, 3)
+                raise AssertionError("nested HTTP retry")
+
+        Client.get.__wrapped__ = self.once
+        client = Client()
+        client._reset_cookies = Mock()
+        transport = BudgetedClient(client)
+
+        def search(group):
+            # Simulate Fli's missing-page loop with the pinned client hook.
+            for _ in range(3):
+                page = transport.get("url")
+                if page.text == "results":
+                    return [cash()]
+                if page.text == "verification":
+                    transport._reset_cookies()
+            raise transport.pending
+
+        module = SimpleNamespace(
+            extract_payload=lambda text: [[], None, [[]], None] if text == "results" else None,
+            _blocked_page_reason=lambda page: page.text)
+        provider = SimpleNamespace(search=search, set_retry_handler=lambda f: setattr(
+            transport, "before_retry", f))
+        calls = CachedCall(self.cache, "pages", options.pop("budget", 10))
+        with patch.dict("sys.modules", {"fli.search._tfs": module}):
+            meta = join_and_rank([award()], provider, calls, {"CAD": Decimal(1)}, **options)[-1]
+        self.assertEqual(calls.new_calls, self.once.call_count)
+        return meta
+
+    def test_native_verification_recovery(self):
+        meta = self.run_pages(["verification", "results"])
+        self.assertEqual(meta["exact_matches"], 1)
+        self.assertEqual(meta["cash_retried_requests"], 1)
+        self.assertEqual(meta["cash_errors"][0]["decision"], "fli_retry")
+
+    def test_native_recovery_respects_budget(self):
+        meta = self.run_pages(["error_response"], budget=1)
+        self.assertEqual(meta["cash_scan_stop_reason"], "cash_budget_exhausted")
+        self.assertEqual(self.once.call_count, 1)
+
+    def test_persistent_verification_stops(self):
+        meta = self.run_pages(["verification"] * 3)
+        self.assertEqual(meta["cash_scan_stop_reason"], "verification")
+        self.assertEqual(self.once.call_count, 3)
+
+    def test_unsupported_client_stops_immediately(self):
+        meta = self.run_pages(["unsupported"])
+        self.assertEqual(meta["cash_scan_stop_reason"], "unsupported_client")
+        self.assertEqual(self.once.call_count, 1)
 
     def test_reported_groups_recover_without_cross_matching(self):
         # Replay the 18 reported query identities with synthetic fares and failures.
