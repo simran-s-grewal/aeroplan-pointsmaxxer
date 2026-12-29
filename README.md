@@ -159,6 +159,105 @@ Successful responses are stored in the local SQLite cache
 `.cache/aeroplan_pointsmaxxer.sqlite3` (default age limit: 6 hours). To bypass cached data,
 use `--cache-hours 0`. To create a separate cache, use `--cache path/to/cache.sqlite3`.
 
+## Resume a long scan on Raspberry Pi
+
+Run from the repository directory inside tmux with the original SQLite file
+and the original output directory. For the December 29 scan, use this command.
+
+```bash
+source venv/bin/activate
+set -o pipefail
+python -u aeroplan_pointsmaxxer.py \
+  --resume-from output/comprehensive \
+  --cache-hours 24 --max-cash-searches 15000 \
+  --cash-request-delay 2 --cash-retries 2 \
+  --cash-backoff-base 5 --cash-backoff-max 60 \
+  2>&1 | tee -a scanner.log
+```
+
+This reads the completed award snapshot from `summary.json`, `routes_by_origin.json`
+and `awards.json`. It makes **zero Seats.aero calls**. The snapshot determines
+origins, destinations, dates, programs, points limit and cabin, even after
+midnight. It freezes award availability, so confirm availability before booking.
+Past departures can still match valid cached quotes. Missing past fares are
+marked `past_departure`. Start a fresh scan for updated awards.
+
+For a small smoke test, add `--retry-failed-only` and replace the budget with
+`--max-cash-searches 3`. This uses `cash_search_failed` rows in the source
+`unmatched.json`. It also includes all still-valid cash hits in the rankings.
+Omit the small budget to retry all failures within the usual budget. Omit
+`--retry-failed-only` to also work through groups never attempted. You can
+reuse the same original snapshot each time. To select failures from a newer
+run, point `--resume-from` at that run.
+
+Press Ctrl-C once or send SIGTERM and allow time for the current request or
+backoff and file writes. Each successful response commits immediately to
+SQLite. Cash quotes stream to disk. Reports use temporary files and rename
+on completion. The default output directory is timestamped. A nonempty
+`--output-dir` gets a new timestamped child so previous results survive.
+Power loss or SIGKILL can leave temporary files. Reuse the last completed
+award snapshot or repeat the original command with **explicit dates** and
+the same batch size if awards were interrupted. A fresh award search must
+still fit the public window. The original award and cash cache keys are
+unchanged. `--award-cache-hours` and `--cash-cache-hours` independently
+override `--cache-hours` for live searches. Expired entries are refreshed
+on demand. A snapshot intentionally bypasses award expiration.
+
+## How cash failures are handled
+
+In [Fli 0.11.1](https://github.com/punitarani/fli/blob/v0.11.1/fli/search/flights.py),
+the session warning concerns booking options. This scanner uses the one-way
+fetch path with session capture off. The separate parse exception means the
+decoded Google search page did not have the expected flight buckets at
+positions 2 and 3, or a bucket lacked its row array. The original logs cannot
+distinguish throttling from incomplete data or a layout change.
+[Issue 276](https://github.com/punitarani/fli/issues/276) describes an error
+envelope that can masquerade as empty inventory. An envelope alone does
+not establish an HTTP 429.
+
+The adapter in `cash_search.py` checks the page before Fli parses rows.
+It requires an explicit row array, accepts empty lists, and defers ambiguous
+shapes, including two absent buckets. It records only structural types and
+lengths, status and retry metadata. It uses private functions from the pinned
+release. Retest before upgrading. Fli may omit individual undecodable rows
+or return only a subset of Google fares. Its segment model requires airport
+enum members. Missing codes such as DJT are skipped locally without airport
+substitution, retries or budget use.
+
+- Each new one-way search attempt, including retries, counts against
+  `--max-cash-searches`. Cache hits are free. The adapter disables nested
+  page and HTTP retries while retaining Fli's limiter and timeouts. HTTP
+  redirects within one GET are part of the same attempt.
+- The default interval between starts is two seconds (`--cash-delay` or
+  `--cash-request-delay`, minimum 0.5). At two seconds, 10,802 uncached
+  groups take at least six hours. Allow extra time for retries and I/O.
+- Timeouts, connection failures, transient HTTP errors, error envelopes and
+  malformed pages get two retries by default. The wait is randomly selected
+  between half and all of the current ceiling. The ceiling starts at five
+  seconds and doubles up to 60. Set `--cash-retries 0` for one attempt.
+- A failed group is deferred after exhausting retries. Five consecutive
+  exhausted transient groups stop new requests. Cached hits and permanent
+  group errors do not affect that streak. HTTP 429, access checks, certificate
+  problems or unexpected exceptions stop new searches immediately. A
+  Retry-After deadline persists in SQLite across runs. A wait above the
+  backoff cap stops the run instead of retrying early. Respect the deadline
+  and investigate access errors before restarting. Cached groups still run.
+
+### Reading summary.json
+
+`cash_groups_processed` includes cache hits and valid empty results.
+`cash_groups_attempted` counts distinct groups with a new attempt.
+`cash_new_searches` includes `cash_retried_requests`. Unattempted groups
+exclude cache hits and include local rejections. Processed, permanently
+failed and deferred groups sum to the total. Deferred includes skipped
+work. `cash_errors` lists individual failures, including recovered attempts,
+with query, attempt (zero for preflight), category, HTTP status, shape and
+decision. Rate-limit and malformed counters count events. Empty results and
+unsupported airports count groups. `matched` and `exact_matches` count ranked
+awards. A valid empty group can produce `no_exact_flight_match`. Missing cash
+data is a separate failure. Check `cash_scan_stop_reason`, `unmatched_by_reason`
+and `complete` before comparing rankings across runs.
+
 ## Access limits & practical constraints
 
 Public Seats.aero MCP access is limited to cached departures within 60 days.
@@ -170,7 +269,7 @@ is 600 new tool calls per run (including route discovery), configurable up to
 used some of the quota with other clients, a scan may stop earlier.
 
 Fli is an unofficial Google Flights client; its underlying data access can
-change. The scanner spaces new searches at least one second apart by default,
+change. The scanner spaces new searches at least two seconds apart by default,
 stops on rate limits/access errors or repeated failures, and retains partial
 results. No attempt is made to bypass access restrictions.
 
@@ -180,7 +279,7 @@ results. No attempt is made to bypass access restrictions.
 python -m unittest -v
 ```
 
-The 15 offline tests cover multi-origin route discovery, shared call budgets,
+The offline tests cover multi-origin route discovery, shared call budgets,
 exact identity keys, cabin verification, departure
 ambiguity, currency handling, CPP math, pagination, grouping, caching, and
 budget/resumption behavior.

@@ -3,6 +3,12 @@ import tempfile
 from pathlib import Path
 from decimal import Decimal
 import unittest
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
+
+from cash_search import Failure, SingleGet, validate_payload
+from aeroplan_pointsmaxxer import FliProvider, main
 
 from aeroplan_pointsmaxxer import (
     Cache, CachedCall, GroupKey, award_key, cash_key, choose_cash, join_and_rank,
@@ -261,6 +267,207 @@ class TestMultipleOrigins(unittest.TestCase):
             self.assertEqual(coverage["YTZ"]["status"], "not_scanned_after_award_error")
             self.assertTrue(errors)
             cache.close()
+
+
+class CashRecovery(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.cache = Cache(self.root / "test.db", 24)
+        self.addCleanup(self.cache.close)
+        self.sleep = self.enter_patch(patch("cash_search.time.sleep"))
+        self.enter_patch(patch("cash_search.random.uniform", side_effect=lambda lo, hi: hi))
+
+    def enter_patch(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def scan(self, answers, rows=None, budget=50, **options):
+        self.calls = CachedCall(self.cache, "cash", budget)
+        provider = SimpleNamespace(search=Mock(side_effect=answers))
+        self.ranked, self.unmatched, _, meta = join_and_rank(
+            rows or [award()], provider, self.calls, {"CAD": Decimal(1)}, **options)
+        return meta
+
+    def test_short_response_recovers(self):
+        with self.assertRaises(Failure) as ctx:
+            validate_payload([[]])
+        meta = self.scan([ctx.exception, [cash()]])
+        self.assertEqual((meta["cash_malformed_responses"], meta["exact_matches"]), (1, 1))
+        self.assertEqual((meta["cash_retried_requests"], self.calls.new_calls), (1, 2))
+        self.sleep.assert_called_once_with(5)
+        self.assertTrue(meta["cash_groups_complete"])
+
+    def test_repeated_bad_payload_never_cached(self):
+        meta = self.scan([None, {}, IndexError()], base=4, cap=6)
+        self.assertEqual(self.sleep.call_args_list, [call(4), call(6)])
+        self.assertEqual(meta["cash_malformed_responses"], 3)
+        self.assertEqual(meta["cash_groups_deferred"], 1)
+        self.assertFalse(meta["cash_groups_complete"])
+        self.assertEqual(self.scan([[cash()]])["exact_matches"], 1)
+        self.assertEqual(self.calls.hits, 0)
+
+    def test_explicit_empty_only(self):
+        for bad in (None, [], [None]*4, [[], None, [], None], [[], None, [None], None]):
+            with self.assertRaises(Failure):
+                validate_payload(bad)
+        validate_payload([[], None, [[]], None])
+        meta = self.scan([[]])
+        self.assertEqual(meta["cash_empty_groups"], 1)
+        self.assertTrue(meta["cash_groups_complete"])
+        self.assertEqual(self.unmatched[0]["reason"], "no_exact_flight_match")
+        self.scan([])
+        self.assertEqual(self.calls.hits, 1)
+
+    def test_unsupported_airports_do_not_trip_breaker(self):
+        enum = SimpleNamespace(__members__={"YYZ": 1, "EWR": 2})
+        provider = SimpleNamespace(validate=FliProvider.validate, search=Mock(return_value=[cash()]))
+        calls = CachedCall(self.cache, "airport", 1)
+        rows = [award(destination="DJT", departs_at=f"2099-01-0{i} 16:20") for i in range(1,7)]
+        rows.append(award(departs_at="2099-01-07 16:20"))
+        with patch.dict("sys.modules", {"fli.models": SimpleNamespace(Airport=enum)}):
+            meta = join_and_rank(rows, provider, calls, {})[-1]
+        self.assertEqual(meta["cash_unsupported_airports"], 6)
+        self.assertEqual(meta["cash_groups_permanently_failed"], 6)
+        self.assertIsNone(meta["cash_scan_stop_reason"])
+        self.assertEqual(calls.new_calls, 1)
+        self.assertEqual(provider.search.call_args.args[0].destination, "EWR")
+
+    def test_rate_limit_preserves_pause_across_runs(self):
+        cause = RuntimeError()
+        cause.response = SimpleNamespace(status_code=429, headers={"Retry-After": "90"})
+        wrapped = RuntimeError("wrapped")
+        wrapped.__cause__ = cause
+        meta = self.scan([wrapped], [award(), award(destination="ORD")])
+        self.assertEqual(meta["cash_rate_limit_errors"], 1)
+        self.assertEqual(meta["cash_errors"][0]["http_status"], 429)
+        self.assertEqual(meta["cash_groups_unattempted"], 1)
+        self.assertEqual(self.scan([])["cash_scan_stop_reason"], "retry_after")
+        self.assertEqual(self.calls.new_calls, 0)
+
+    def test_service_unavailable_retry_after(self):
+        error = RuntimeError()
+        error.response = SimpleNamespace(status_code=503, headers={"retry-after": "12"})
+        self.scan([error, [cash()]])
+        self.sleep.assert_called_once_with(12)
+        self.assertEqual(len(self.ranked), 1)
+
+    def test_access_stop_still_reads_later_cache(self):
+        self.scan([[cash(destination="ORD")]], [award(destination="ORD")])
+        meta = self.scan([RuntimeError("HTTP 403")], [award(), award(destination="ORD")])
+        self.assertEqual(meta["cash_scan_stop_reason"], "access_denied")
+        self.assertEqual((self.calls.new_calls, self.calls.hits), (1, 1))
+        self.assertEqual(len(self.ranked), 1)
+        self.sleep.assert_not_called()
+
+    def test_outage_and_isolated_failures(self):
+        rows = [award(destination=d) for d in ("EWR","LGA","ORD","SEA","SFO","YUL","YYC")]
+        meta = self.scan([TimeoutError(), []] + [TimeoutError()] * 5, rows, retries=0)
+        self.assertEqual(meta["cash_scan_stop_reason"], "sustained_failures")
+        self.assertEqual(meta["cash_groups_processed"], 1)
+        self.assertEqual(self.calls.new_calls, 7)
+        self.assertEqual(self.scan([TimeoutError()]*5, rows, retries=0)["cash_groups_unattempted"], 1)
+
+    def test_budget_during_retry(self):
+        meta = self.scan([TimeoutError(), TimeoutError()], budget=2)
+        self.assertEqual(meta["cash_retried_requests"], 1)
+        self.assertEqual(meta["cash_scan_stop_reason"], "cash_budget_exhausted")
+        self.assertEqual(self.sleep.call_count, 1)
+
+    def test_interrupted_then_resume(self):
+        rows = [award(), award(destination="LGA")]
+        meta = self.scan([[cash()], KeyboardInterrupt()], rows)
+        self.assertEqual(meta["cash_scan_stop_reason"], "interrupted")
+        self.assertEqual(len(self.ranked), 1)
+        meta = self.scan([[cash(destination="LGA")]], rows)
+        self.assertEqual((len(self.ranked), self.calls.hits), (2, 1))
+        self.assertTrue(meta["cash_groups_complete"])
+
+    def test_transport_rejects_bad_pages_before_fli_retries(self):
+        response = SimpleNamespace(headers={}, status_code=200, url="https://example.org", text="")
+        once = Mock(return_value=response)
+        class Client:
+            def get(self):
+                raise AssertionError("nested retry")
+            get.__wrapped__ = once
+        transport = SingleGet(Client())
+        for reason, expected in [(None, "malformed_response"), ("verification", "access_denied"),
+                                 ("error_response", "upstream_envelope")]:
+            module = SimpleNamespace(extract_payload=lambda text: None,
+                                     _blocked_page_reason=lambda r: reason)
+            with patch.dict("sys.modules", {"fli.search._tfs": module}):
+                with self.assertRaises(Failure) as ctx:
+                    transport.get("url")
+                self.assertEqual(ctx.exception.category, expected)
+        self.assertEqual(once.call_count, 3)
+
+    def test_reported_groups_recover_without_cross_matching(self):
+        # Replay the 18 reported query identities with synthetic fares and failures.
+        cases = {
+            ("YYZ", "EWR"): "02-01 02-10",
+            ("YYZ", "LGA"): "01-11 01-25 01-28 02-04 02-06 02-09 02-10 02-16 02-18",
+            ("YTZ", "ORD"): "02-25 02-27",
+            ("YYZ", "ORD"): "01-13 01-14 01-15 01-16 01-18",
+        }
+        rows = [award(origin=o, destination=d, departs_at=f"2027-{day} 16:20")
+                for (o, d), days in cases.items() for day in days.split()]
+        attempted = set()
+
+        def answer(group):
+            if group not in attempted:
+                attempted.add(group)
+                raise Failure("malformed_response", 200)
+            quote = cash(origin=group.origin, destination=group.destination,
+                         departs_at=group.flight_date + "T16:20:00")
+            return [quote, dict(quote, cabin="business", price=1),
+                    dict(quote, currency="USD", price=2)]
+
+        meta = self.scan(answer, rows)
+        self.assertEqual(len(attempted), 18)
+        self.assertEqual(meta["cash_retried_requests"], 18)
+        self.assertEqual(meta["exact_matches"], 18)
+        self.assertTrue(all(r["cash_fare_cad"] == 270 for r in self.ranked))
+
+    def test_interrupted_award_scan_stops_new_requests(self):
+        calls = CachedCall(self.cache, "awards", 20)
+        calls.cancelled = True
+        seats = Mock()
+        rows, _, _, errors, complete = scan_awards_by_origin(
+            seats, calls, ["YYZ"], None, "2027-01-15", "2027-01-15",
+            ["aeroplan"], "all", None, 50)
+        self.assertFalse(complete)
+        self.assertIn("interrupted", errors[0])
+        self.assertEqual(rows, [])
+        seats.call.assert_not_called()
+
+    def test_cli_resume_failed_only_and_keep_original(self):
+        source = self.root / "prior"
+        source.mkdir()
+        rows = [award(), award(destination="LGA")]
+        summary = dict(award_scan_complete=True, origins=["YYZ"], start="2027-01-15",
+                       end="2027-01-15", cabin_filter="all", max_points=None,
+                       programs=["aeroplan"], award_records=2, origin_coverage={"YYZ": {}},
+                       destinations_discovered=True)
+        for file, data in [("summary", summary), ("awards", rows), ("ranked", [1]),
+                           ("routes_by_origin", {"YYZ": ["LGA", "EWR"]}),
+                           ("unmatched", [{"reason":"cash_search_failed", "award":rows[0]}])]:
+            (source / (file + ".json")).write_text(json.dumps(data))
+        args = ["scan", "--resume-from", str(source), "--retry-failed-only",
+                "--output-dir", str(source), "--cache", str(self.root / "cli.db")]
+        with patch("sys.argv", args), patch("aeroplan_pointsmaxxer.SeatsAeroClient") as seats, \
+                patch("aeroplan_pointsmaxxer.FliProvider") as fli:
+            fli.return_value.search.return_value = [cash()]
+            self.assertEqual(main(), 2)
+            seats.assert_not_called()
+            fli.return_value.search.assert_called_once_with(award_key(rows[0]).group)
+        output = next(source.glob("run-*"))
+        report = json.loads((output / "summary.json").read_text())
+        self.assertEqual(report["award_new_calls"], 0)
+        self.assertEqual(report["start"], summary["start"])
+        self.assertEqual(report["matched"], 1)
+        self.assertEqual(len(json.loads((output / "cash_quotes.json").read_text())), 1)
+        self.assertEqual((source / "ranked.json").read_text(), "[1]")
 
 
 if __name__ == "__main__":

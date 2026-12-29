@@ -13,13 +13,16 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import csv
 import json
+import math
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import sys
 import time
 from typing import Any, Callable, Iterable
 
+from cash_search import CashScan, Failure, SingleGet, classify
 from aeroplan_pointsmaxxer_seats_aero import SeatsAeroClient, SeatsAeroError
 
 CABINS = {
@@ -214,18 +217,26 @@ class CachedCall:
         self.cache, self.namespace, self.max_new, self.delay = cache, namespace, max_new, delay
         self.new_calls = self.hits = 0
         self.last_call = 0.0
+        self.cancelled = False
 
     def run(self, arguments: dict[str, Any], function: Callable[[], Any]) -> tuple[Any, str]:
+        if self.cancelled:
+            raise BudgetExceeded("Scan interrupted")
         key = self.cache.key(self.namespace, arguments)
         hit = self.cache.get(key)
         if hit is not None:
             self.hits += 1
             return hit
+        return self.fetch(key, function)
+
+    def fetch(self, key: str, function: Callable[[], Any]) -> tuple[Any, str]:
         if self.new_calls >= self.max_new:
             raise BudgetExceeded(f"{self.namespace} reached its limit of {self.max_new} new calls")
         wait = self.delay - (time.monotonic() - self.last_call)
         if wait > 0:
             time.sleep(wait)
+        if self.cancelled:
+            raise BudgetExceeded("Scan interrupted")
         self.new_calls += 1
         self.last_call = time.monotonic()
         result = function()
@@ -410,6 +421,16 @@ class FliProvider:
     def __init__(self):
         from fli.search import SearchFlights
         self.searcher = SearchFlights()
+        self.searcher.client = SingleGet(self.searcher.client)
+
+    @staticmethod
+    def validate(key: GroupKey):
+        from fli.models import Airport
+        for code in (key.origin, key.destination):
+            if code not in Airport.__members__:
+                raise Failure("unsupported_airport")
+        if date.fromisoformat(key.flight_date) < date.today():
+            raise Failure("past_departure")
 
     def search(self, key: GroupKey) -> list[dict[str, Any]]:
         from fli.models import (
@@ -429,7 +450,17 @@ class FliProvider:
             seat_type=SeatType[CABINS[key.cabin]], stops=MaxStops.NON_STOP,
             sort_by=SortBy.CHEAPEST, show_all_results=True,
         )
-        results = self.searcher.search(filters, currency=CURRENCY, language="en-CA", country="CA")
+        transport = self.searcher.client
+        try:
+            results = self.searcher._fetch_flights(
+                filters, currency=CURRENCY, language="en-CA", country="CA", capture_session=False,
+            )
+        except Failure:
+            raise
+        except Exception as exc:
+            raise classify(exc, transport.response, transport.shape) from exc
+        finally:
+            transport.response = transport.shape = None
         normalized: list[dict[str, Any]] = []
         for item in results or []:
             if not item.legs:
@@ -540,7 +571,7 @@ def rank_one(award: dict[str, Any], key: MatchKey, cash: dict[str, Any],
 
 def join_and_rank(
     awards: list[dict[str, Any]], provider: Any, calls: CachedCall,
-    fx: dict[str, Decimal],
+    fx: dict[str, Decimal], *, retries=2, base=5, cap=60, only=None, quote_sink=None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     groups: dict[GroupKey, list[tuple[dict[str, Any], MatchKey]]] = defaultdict(list)
     unmatched: list[dict[str, Any]] = []
@@ -555,11 +586,8 @@ def join_and_rank(
 
     ranked: list[dict[str, Any]] = []
     quotes: list[dict[str, Any]] = []
-    group_errors: list[dict[str, Any]] = []
-    unprocessed_reason: str | None = None
-    budget_exhausted = False
-    consecutive_failures = 0
-    processed = 0
+    scan = CashScan(provider, calls, log, retries, base, cap, only)
+    processed = empty = 0
 
     # Deterministic grouping; cheapest award point costs first when a run has a
     # cash search budget. A budget-limited run is explicitly marked partial.
@@ -574,40 +602,20 @@ def join_and_rank(
         return (min(cost, default=Decimal("Infinity")), group)
 
     for i, (group, entries) in enumerate(sorted(groups.items(), key=group_priority), 1):
-        if unprocessed_reason:
-            unmatched.extend({"reason": unprocessed_reason, "award": award}
-                             for award, _ in entries)
+        cash_rows, stamp = scan.lookup(group, to_group_dict(group))
+        if cash_rows is None:
+            unmatched.extend({"reason": stamp, "award": a} for a, _ in entries)
             continue
-        try:
-            cash_rows, stamp = calls.run(to_group_dict(group), lambda: provider.search(group))
-            if not isinstance(cash_rows, list):
-                raise ValueError("Fli response is not a flight list")
-        except BudgetExceeded:
-            unmatched.extend({"reason": "cash_budget_exhausted", "award": award}
-                             for award, _ in entries)
-            if not budget_exhausted:
-                log(f"Reached cash search budget at group {i}/{len(groups)}. Re-run to resume from cache.")
-            budget_exhausted = True
-            # Remaining cached groups are still processed without new network calls.
-            continue
-        except Exception as exc:
-            consecutive_failures += 1
-            detail = str(exc)
-            group_errors.append({"group": to_group_dict(group), "detail": detail[:600]})
-            unmatched.extend({"reason": "cash_search_failed", "detail": detail[:600], "award": a}
-                             for a, _ in entries)
-            log(f"Cash group {i}/{len(groups)} failed: {detail[:240]}")
-            if ("429" in detail or "rate limit" in detail.lower() or
-                    "403" in detail or "access denied" in detail.lower() or
-                    consecutive_failures >= 5):
-                unprocessed_reason = "cash_search_stopped_after_errors"
-            continue
-        consecutive_failures = 0
+        if not cash_rows:
+            empty += 1
         processed += 1
         indexed: dict[MatchKey, list[dict[str, Any]]] = defaultdict(list)
         for row in cash_rows:
             quote = {**row, "cash_retrieved_at": stamp, "query": to_group_dict(group)}
-            quotes.append(quote)
+            if quote_sink is None:
+                quotes.append(quote)
+            else:
+                quote_sink(quote)
             try:
                 key = cash_key(quote)
                 if key.group == group:
@@ -628,8 +636,8 @@ def join_and_rank(
                 ranked.append(rank_one(award, key, chosen, fx))
             except (ValueError, InvalidOperation) as exc:
                 unmatched.append({"reason": "invalid_points_or_tax", "detail": str(exc), "award": award})
-        if i % 10 == 0 or i == len(groups):
-            log(f"Cash groups {i}/{len(groups)}; {len(ranked)} exact matches ranked")
+        if processed % 10 == 0 or i == len(groups):
+            log(f"Cash groups processed {processed}/{len(groups)}, {len(ranked)} exact matches ranked")
 
     ranked.sort(key=lambda r: (-r["cpp"], r["award_points"], r["flight_date"], r["flight_numbers"]))
     for i, row in enumerate(ranked, 1):
@@ -638,15 +646,28 @@ def join_and_rank(
         "cash_groups_total": len(groups),
         "cash_groups_processed": processed,
         "cash_groups_complete": processed == len(groups),
-        "cash_errors": group_errors,
-        "cash_scan_stop_reason": unprocessed_reason or ("cash_budget_exhausted" if budget_exhausted else None),
+        "cash_errors": scan.errors,
+        "cash_scan_stop_reason": scan.stop,
+        "cash_groups_failed_after_attempt": scan.counts["attempted"] - (processed - calls.hits),
+        "cash_groups_attempted": scan.counts["attempted"],
+        "cash_groups_unattempted": len(groups) - calls.hits - scan.counts["attempted"],
+        "cash_retried_requests": scan.counts["retried"],
+        "cash_groups_permanently_failed": scan.counts["permanent"],
+        "cash_groups_deferred": scan.counts["deferred"],
+        "cash_unsupported_airports": scan.counts["unsupported_airport"],
+        "cash_rate_limit_errors": scan.counts["rate_limit"],
+        "cash_malformed_responses": scan.counts["malformed_response"],
+        "cash_empty_groups": empty,
+        "exact_matches": len(ranked),
     }
     return ranked, unmatched, quotes, meta
 
 
 def write_json(path: Path, data: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, ensure_ascii=False, allow_nan=False)
+        handle.write("\n")
     tmp.replace(path)
 
 
@@ -696,7 +717,14 @@ def main() -> int:
     p.add_argument("--max-award-calls", type=int, default=600, help="New Seats.aero tool calls, including route discovery")
     p.add_argument("--max-cash-searches", type=int, default=250, help="New Fli route/date/cabin searches per run")
     p.add_argument("--award-batch-size", type=int, default=50, help="Destinations per Seats.aero search (1–100)")
-    p.add_argument("--cash-delay", type=float, default=1.0, help="Minimum seconds between new Fli searches")
+    p.add_argument("--resume-from", type=Path, help="Reuse completed award snapshot in this directory")
+    p.add_argument("--retry-failed-only", action="store_true", help="Only query failed groups from --resume-from")
+    p.add_argument("--cash-retries", type=int, default=2)
+    p.add_argument("--cash-backoff-base", type=float, default=5)
+    p.add_argument("--cash-backoff-max", type=float, default=60)
+    p.add_argument("--cash-cache-hours", type=float)
+    p.add_argument("--award-cache-hours", type=float)
+    p.add_argument("--cash-delay", "--cash-request-delay", type=float, default=2.0, help="Minimum seconds between new Fli searches")
     p.add_argument("--cache-hours", type=float, default=6, help="Cache TTL; 0 ignores old cached responses")
     p.add_argument("--cache", type=Path, default=Path(".cache/aeroplan_pointsmaxxer.sqlite3"))
     p.add_argument("--output-dir", type=Path, default=Path("output/") / datetime.now().strftime("%Y%m%d-%H%M%S"))
@@ -704,7 +732,36 @@ def main() -> int:
     p.add_argument("--top", type=int, default=10, help="Number of ranked matches shown in terminal")
     args = p.parse_args()
 
+    snapshot = None
+    only = None
     try:
+        if args.retry_failed_only and not args.resume_from:
+            raise ValueError("--retry-failed-only requires --resume-from")
+        if args.resume_from:
+            source = args.resume_from
+            if args.destinations:
+                raise ValueError("A resume uses the original destination filter. Omit --destinations.")
+            snapshot = json.loads((source / "summary.json").read_text())
+            if not snapshot.get("award_scan_complete"):
+                raise ValueError("Incomplete awards. Repeat the original search with explicit dates.")
+            args.origins = snapshot["origins"]
+            args.start, args.end = snapshot["start"], snapshot["end"]
+            args.cabin, args.max_points = snapshot["cabin_filter"], snapshot["max_points"]
+            args.programs = ",".join(snapshot["programs"])
+            if not args.fx:
+                args.fx = [f"{k}={v}" for k,v in snapshot.get("fx_cad_per_unit", {}).items()]
+            awards = json.loads((source / "awards.json").read_text())
+            if len(awards) != snapshot["award_records"]:
+                raise ValueError("Award snapshot count differs from summary")
+            routes = json.loads((source / "routes_by_origin.json").read_text())
+            origin_coverage = snapshot["origin_coverage"]
+            discovered = snapshot["destinations_discovered"]
+            award_errors, award_complete = [], True
+            if args.retry_failed_only:
+                failed = json.loads((source / "unmatched.json").read_text())
+                only = {award_key(row["award"]).group for row in failed
+                        if row["reason"] == "cash_search_failed"}
+                del failed
         origins = list(dict.fromkeys(
             airport(code) for value in (args.origins or ["YYZ"])
             for code in comma_list(value.upper())
@@ -719,12 +776,18 @@ def main() -> int:
             raise ValueError("--destinations must contain at least one airport")
         start = date.fromisoformat(args.start) if args.start else date.today()
         end = date.fromisoformat(args.end) if args.end else start + timedelta(days=args.days - 1)
-        if args.days < 1 or start < date.today() or end < start or end > date.today() + timedelta(days=60):
+        if not snapshot and (args.days < 1 or start < date.today() or end < start or end > date.today() + timedelta(days=60)):
             raise ValueError("Dates must be in the public Seats.aero window: today through 60 days ahead")
         if not 1 <= args.max_award_calls <= 900:
             raise ValueError("--max-award-calls must be 1-900, leaving headroom under the public quota")
         if args.max_cash_searches < 1 or not 1 <= args.award_batch_size <= 100:
             raise ValueError("Cash search budget must be positive; award batch size must be 1-100")
+        for value in (args.cash_delay, args.cache_hours, args.cash_cache_hours,
+                      args.award_cache_hours, args.cash_backoff_base, args.cash_backoff_max):
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise ValueError("Delays and cache hours must be finite and nonnegative")
+        if not 0 <= args.cash_retries <= 10 or not 0 < args.cash_backoff_base <= args.cash_backoff_max:
+            raise ValueError("Require 0–10 retries and 0 < backoff base <= backoff max")
         if args.cash_delay < 0.5 or args.cache_hours < 0 or args.top < 0:
             raise ValueError("Require --cash-delay >= 0.5, --cache-hours >= 0, and --top >= 0")
         if args.max_points is not None and args.max_points < 1:
@@ -733,23 +796,37 @@ def main() -> int:
         if not programs or "all" in programs:
             raise ValueError("Specify explicit programs (e.g. aeroplan, flyingblue), not 'all'")
         fx = fx_rates(args.fx)
+        if args.output_dir.exists() and any(args.output_dir.iterdir()):
+            args.output_dir /= datetime.now().strftime("run-%Y%m%d-%H%M%S-%f")
         args.output_dir.mkdir(parents=True, exist_ok=True)
+        log(f"Saving scan to {args.output_dir}")
         cache = Cache(args.cache, args.cache_hours)
-    except (ValueError, OSError, sqlite3.Error) as exc:
+    except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
         p.error(str(exc))
 
+    previous_signals = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     started_at = now_iso()
     award_calls = CachedCall(cache, "seats_mcp_v1", args.max_award_calls)
     cash_calls = CachedCall(cache, "fli_0.11.1_search_cad_v1", args.max_cash_searches, args.cash_delay)
 
     try:
-        client = SeatsAeroClient()
-        discovered = requested_destinations is None
-        awards, routes, origin_coverage, award_errors, award_complete = scan_awards_by_origin(
-            client, award_calls, origins, requested_destinations,
-            start.isoformat(), end.isoformat(), programs, args.cabin,
-            args.max_points, args.award_batch_size,
-        )
+        def request_stop(signum, frame):
+            cash_calls.cancelled = award_calls.cancelled = True
+
+        # Finish the current group and flush output even if interrupted during ranking.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, request_stop)
+
+        if not snapshot:
+            if args.award_cache_hours is not None:
+                cache.ttl = args.award_cache_hours * 3600
+            discovered = requested_destinations is None
+            awards, routes, origin_coverage, award_errors, award_complete = scan_awards_by_origin(
+                SeatsAeroClient(), award_calls, origins, requested_destinations,
+                start.isoformat(), end.isoformat(), programs, args.cabin,
+                args.max_points, args.award_batch_size,
+            )
+        cache.ttl = (args.cache_hours if args.cash_cache_hours is None else args.cash_cache_hours) * 3600
         destinations = sorted({d for route_list in routes.values() if route_list for d in route_list})
         write_json(args.output_dir / "destinations.json", destinations)
         write_json(args.output_dir / "routes_by_origin.json", routes)
@@ -760,13 +837,25 @@ def main() -> int:
             provider = FliProvider()
         except ImportError as exc:
             raise RuntimeError("Fli not installed. Run: python -m pip install -r requirements.txt") from exc
-        ranked, unmatched, quotes, cash_meta = join_and_rank(
-            awards, provider, cash_calls, fx,
-        )
+        # Stream raw quotes so a long scan need not hold all Google results in RAM.
+        tmp = args.output_dir / "cash_quotes.json.tmp"
+        with tmp.open("w", encoding="utf-8") as handle:
+            separator = ""
+            handle.write("[")
+            def emit(quote):
+                nonlocal separator
+                handle.write(separator + json.dumps(quote, allow_nan=False))
+                separator = ",\n"
+
+            ranked, unmatched, _, cash_meta = join_and_rank(
+                awards, provider, cash_calls, fx, retries=args.cash_retries,
+                base=args.cash_backoff_base, cap=args.cash_backoff_max, only=only, quote_sink=emit,
+            )
+            handle.write("]\n")
+        tmp.replace(args.output_dir / "cash_quotes.json")
         write_json(args.output_dir / "ranked.json", ranked)
         write_ranked_csv(args.output_dir / "ranked.csv", ranked)
         write_json(args.output_dir / "unmatched.json", unmatched)
-        write_json(args.output_dir / "cash_quotes.json", quotes)
         matched_counts = Counter(row["origin"] for row in ranked)
         unmatched_counts = Counter(row["award"].get("origin") for row in unmatched)
         for origin, coverage in origin_coverage.items():
@@ -782,6 +871,7 @@ def main() -> int:
             "passengers": 1, "nonstop_only": True, "destinations_discovered": discovered,
             "destination_count": len(destinations), "award_records": len(awards),
             "max_points": args.max_points, "award_scan_complete": award_complete,
+            "award_snapshot": str(args.resume_from) if snapshot else None,
             "award_errors": award_errors, "award_new_calls": award_calls.new_calls,
             "award_cache_hits": award_calls.hits,
             "cash_new_searches": cash_calls.new_calls, "cash_cache_hits": cash_calls.hits,
@@ -813,6 +903,8 @@ def main() -> int:
         })
         return 1
     finally:
+        for sig, handler in previous_signals.items():
+            signal.signal(sig, handler)
         cache.close()
 
 
