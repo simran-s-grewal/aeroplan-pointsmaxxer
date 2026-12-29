@@ -1,0 +1,39 @@
+{
+  "started_at": "2026-12-29T18:19:36.128889+00:00",
+  "finished_at": "2026-12-29T18:20:19.593775+00:00",
+  "origin": "YYZ",
+  "start": "2027-01-15",
+  "end": "2027-01-15",
+  "programs": [
+    "aeroplan"
+  ],
+  "cabin_filter": "all",
+  "currency": "CAD",
+  "passengers": 1,
+  "nonstop_only": true,
+  "destinations_discovered": true,
+  "destination_count": 170,
+  "award_records": 435,
+  "max_points": null,
+  "award_scan_complete": true,
+  "award_errors": [],
+  "award_new_calls": 14,
+  "award_cache_hits": 0,
+  "cash_new_searches": 8,
+  "cash_cache_hits": 0,
+  "cash_groups_total": 187,
+  "cash_groups_processed": 8,
+  "cash_groups_complete": false,
+  "cash_errors": [],
+  "cash_scan_stop_reason": "cash_budget_exhausted",
+  "matched": 43,
+  "unmatched": 392,
+  "unmatched_by_reason": {
+    "cash_budget_exhausted": 392
+  },
+  "fx_cad_per_unit": {
+    "CAD": "1"
+  },
+  "complete": false,
+  "cpp_formula": "100 * (cash_fare_cad - award_taxes_cad) / award_points"
+}

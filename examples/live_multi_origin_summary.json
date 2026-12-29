@@ -1,0 +1,74 @@
+{
+  "started_at": "2026-12-29T18:33:25.318009+00:00",
+  "finished_at": "2026-12-29T18:33:44.411230+00:00",
+  "origin": null,
+  "origins": [
+    "YYZ",
+    "YHM",
+    "YTZ"
+  ],
+  "start": "2027-01-15",
+  "end": "2027-01-15",
+  "origin_coverage": {
+    "YYZ": {
+      "status": "complete",
+      "destination_count": 1,
+      "skipped_untracked_destinations": [],
+      "award_records": 8,
+      "award_scan_complete": true,
+      "matched": 8,
+      "unmatched": 0
+    },
+    "YHM": {
+      "status": "no_tracked_routes",
+      "destination_count": 0,
+      "award_records": 0,
+      "skipped_untracked_destinations": [
+        "LGA"
+      ],
+      "award_scan_complete": true,
+      "matched": 0,
+      "unmatched": 0
+    },
+    "YTZ": {
+      "status": "complete",
+      "destination_count": 1,
+      "skipped_untracked_destinations": [],
+      "award_records": 5,
+      "award_scan_complete": true,
+      "matched": 5,
+      "unmatched": 0
+    }
+  },
+  "route_count": 2,
+  "programs": [
+    "aeroplan"
+  ],
+  "cabin_filter": "economy",
+  "currency": "CAD",
+  "passengers": 1,
+  "nonstop_only": true,
+  "destinations_discovered": false,
+  "destination_count": 1,
+  "award_records": 13,
+  "max_points": null,
+  "award_scan_complete": true,
+  "award_errors": [],
+  "award_new_calls": 3,
+  "award_cache_hits": 3,
+  "cash_new_searches": 1,
+  "cash_cache_hits": 1,
+  "cash_groups_total": 2,
+  "cash_groups_processed": 2,
+  "cash_groups_complete": true,
+  "cash_errors": [],
+  "cash_scan_stop_reason": null,
+  "matched": 13,
+  "unmatched": 0,
+  "unmatched_by_reason": {},
+  "fx_cad_per_unit": {
+    "CAD": "1"
+  },
+  "complete": true,
+  "cpp_formula": "100 * (cash_fare_cad - award_taxes_cad) / award_points"
+}
