@@ -777,10 +777,12 @@ def main() -> int:
         )
         if requested_destinations == []:
             raise ValueError("--destinations must contain at least one airport")
-        start = date.fromisoformat(args.start) if args.start else date.today()
+        window_start = datetime.now(timezone.utc).date()
+        window_end = window_start + timedelta(days=60)
+        start = date.fromisoformat(args.start) if args.start else window_start
         end = date.fromisoformat(args.end) if args.end else start + timedelta(days=args.days - 1)
-        if not snapshot and (args.days < 1 or start < date.today() or end < start or end > date.today() + timedelta(days=60)):
-            raise ValueError("Dates must be in the public Seats.aero window: today through 60 days ahead")
+        if not snapshot and (args.days < 1 or start < window_start or end < start or end > window_end):
+            raise ValueError(f"Dates must be in the public Seats.aero window: {window_start} through {window_end} (UTC)")
         if not 1 <= args.max_award_calls <= 900:
             raise ValueError("--max-award-calls must be 1-900, leaving headroom under the public quota")
         if args.max_cash_searches < 1 or not 1 <= args.award_batch_size <= 100:
